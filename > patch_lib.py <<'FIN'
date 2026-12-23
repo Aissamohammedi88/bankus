@@ -1,0 +1,64 @@
+cd ~/bankus_projet/bankus && cat > patch_lib.py <<'FIN'
+from pathlib import Path
+p = Path("lib/bankus_transpiler.py")
+s = p.read_text(encoding="utf-8")
+
+def remplacer(a, b):
+    global s
+    if s.count(a) != 1:
+        raise SystemExit("Repère introuvable, rien n'est modifié : " + a)
+    s = s.replace(a, b)
+
+remplacer('S9(13)V99 COMP-3', 'S9(24)V99 COMP-3')
+remplacer('PIC -(13)9,99.")', 'PIC -(24)9,99.")')
+remplacer('A("01 WS-TMP PIC X(80).")',
+          'A("01 WS-AMT PIC S9(24)V99 COMP-3.")\n        A("01 WS-TMP PIC X(80).")')
+remplacer('        L.extend(body)\n', '''        for line in body:
+            code = line.strip()
+            pad = line[:len(line) - len(line.lstrip())]
+            m = re.match(r"MOVE -?(\\d+)(?:,(\\d+))? TO WS-", code)
+            if m and (len(m[1].lstrip("0")) > 24 or len((m[2] or "").rstrip("0")) > 2):
+                raise BkError("montant hors capacité ou plus de 2 décimales : " + code, 0)
+            L.append(line)
+            if code.startswith("COMPUTE "):
+                L.extend([pad + "    ON SIZE ERROR",
+                          pad + '        DISPLAY "ERREUR : depassement de capacite"',
+                          pad + "        MOVE 1 TO RETURN-CODE",
+                          pad + "        STOP RUN",
+                          pad + "END-COMPUTE"])
+''')
+
+a = s.find('if k == "transfer":\n            _, amt, src, dst, ln = s\n            out.')
+b = s.find('        if k == "exit":')
+if a < 0 or b < a:
+    raise SystemExit("Bloc transfer introuvable, rien n'est modifié.")
+s = s[:a] + '''if k == "transfer":
+            _, amt, src, dst, ln = s
+            out.append(f"{pad}COMPUTE WS-AMT ROUNDED = {self.expr(amt)}")
+            out.append(f"{pad}IF WS-AMT < 0 OR WS-AMT > {self.wvar(src)}")
+            out.append(f'{pad}    DISPLAY "REFUS : solde insuffisant ou montant negatif"')
+            out.append(f"{pad}    MOVE 1 TO RETURN-CODE")
+            out.append(f"{pad}    STOP RUN")
+            out.append(f"{pad}END-IF")
+            out.append(f"{pad}COMPUTE {self.wvar(src)} = {self.wvar(src)} - WS-AMT")
+            out.append(f"{pad}COMPUTE {self.wvar(dst)} = {self.wvar(dst)} + WS-AMT")
+            return
+''' + s[b:]
+compile(s, str(p), "exec")
+p.write_text(s, encoding="utf-8")
+
+v = Path("vs.py").read_text()
+v = v.replace('noms = ["BANKUS"', '''def traduit(bk):
+    c, x = bk.with_suffix(".cbl"), bk.with_suffix("")
+    for cmd in (["./bin/bankus","to-cobol",str(bk),"-o",str(c)], ["cobc","-x","-free",str(c),"-o",str(x)]):
+        p = run(cmd)
+        if p.returncode:
+            return p
+    return run([str(x)])
+
+noms = ["BANKUS"''', 1)
+v = v.replace('run([sys.executable,"cobol_grand.py",str(bk)])', 'traduit(bk)')
+Path("vs2.py").write_text(v)
+print("Lib corrigé")
+FIN
+python3 patch_lib.py && python3 vs2.py
